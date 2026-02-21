@@ -1,0 +1,288 @@
+#include <Wire.h>
+#include <math.h>
+#include <ESP32Servo.h>
+
+// ===================== USER SETTINGS =====================
+constexpr int SDA_PIN = 21;
+constexpr int SCL_PIN = 22;
+constexpr uint8_t MPU_ADDR = 0x68; // change to 0x69 if needed
+constexpr int SERVO_PIN = 18;       // GPIO 18 (signal)
+// =========================================================
+
+// --------- MPU registers ----------
+constexpr uint8_t REG_WHO_AM_I   = 0x75;
+constexpr uint8_t REG_PWR_MGMT_1 = 0x6B;
+constexpr uint8_t REG_CONFIG     = 0x1A;
+constexpr uint8_t REG_GYRO_CFG   = 0x1B;
+constexpr uint8_t REG_ACCEL_CFG  = 0x1C;
+constexpr uint8_t REG_ACCEL_XH   = 0x3B;
+constexpr uint8_t REG_GYRO_XH    = 0x43;
+
+// --------- Scaling ----------
+constexpr float ACC_LSB_PER_G = 8192.0f;     // ±4g
+constexpr float GYRO_LSB_PER_DPS = 65.5f;    // ±500 dps
+
+static float norm3(float x, float y, float z) { return sqrtf(x*x + y*y + z*z); }
+
+// --------- I2C helpers ----------
+bool writeReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  return Wire.endTransmission(true) == 0;
+}
+
+uint8_t readReg(uint8_t reg) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0xFF;
+  Wire.requestFrom((int)MPU_ADDR, 1);
+  if (Wire.available()) return Wire.read();
+  return 0xFF;
+}
+
+int16_t read16(uint8_t reg) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return 0;
+  Wire.requestFrom((int)MPU_ADDR, 2);
+  if (Wire.available() < 2) return 0;
+  return (int16_t)((Wire.read() << 8) | Wire.read());
+}
+
+void readAccelGyroRaw(int16_t &ax, int16_t &ay, int16_t &az,
+                      int16_t &gx, int16_t &gy, int16_t &gz) {
+  ax = read16(REG_ACCEL_XH);
+  ay = read16(REG_ACCEL_XH + 2);
+  az = read16(REG_ACCEL_XH + 4);
+  gx = read16(REG_GYRO_XH);
+  gy = read16(REG_GYRO_XH + 2);
+  gz = read16(REG_GYRO_XH + 4);
+}
+
+// --------- Servo alarm ----------
+Servo alarmServo;
+unsigned long lastServoMoveMs = 0;
+bool servoFlip = false;
+
+const int SERVO_A = 20;
+const int SERVO_B = 160;
+const unsigned long SERVO_PERIOD_MS = 120; // lower = faster/louder
+
+void motorOff() {
+  alarmServo.write(90);
+}
+
+void motorOn(unsigned long now) {
+  if (now - lastServoMoveMs >= SERVO_PERIOD_MS) {
+    lastServoMoveMs = now;
+    servoFlip = !servoFlip;
+    alarmServo.write(servoFlip ? SERVO_A : SERVO_B);
+  }
+}
+
+// --------- Detection thresholds ----------
+const float ROT_DPS   = 220.0f;
+float IMPACT_G        = 2.2f;
+const unsigned long IMPACT_WINDOW_MS = 1000;
+
+// --------- Unconscious window ----------
+const unsigned long UNCONSCIOUS_MS = 10000;
+const float aTol = 0.1f;
+const float wTol = 3.0f;
+
+// --------- Filtering ----------
+float wMagFilt = 0.0f;
+const float wAlpha = 0.10f;
+
+// Gyro bias
+float gbx=0, gby=0, gbz=0;
+
+// --------- State machine ----------
+enum class State { ARMED, CANDIDATE, IMPACTED, UNCONSCIOUS };
+State state = State::ARMED;
+State prevState = State::ARMED;
+
+unsigned long tCandidate = 0;
+unsigned long tImpact = 0;
+
+float aRef = 0.0f;
+float wRef = 0.0f;
+bool stableSinceImpact = true;
+
+unsigned long lastPrint = 0;
+
+void calibrateGyroBias() {
+  Serial.println("Gyro bias calibration: keep perfectly still for ~4 seconds...");
+  delay(500);
+
+  for (int i=0;i<50;i++){
+    int16_t axr,ayr,azr,gxr,gyr,gzr;
+    readAccelGyroRaw(axr,ayr,azr,gxr,gyr,gzr);
+    delay(10);
+  }
+
+  const int N = 400;
+  float sx=0, sy=0, sz=0;
+  for (int i=0;i<N;i++){
+    int16_t axr,ayr,azr,gxr,gyr,gzr;
+    readAccelGyroRaw(axr,ayr,azr,gxr,gyr,gzr);
+    sx += gxr / GYRO_LSB_PER_DPS;
+    sy += gyr / GYRO_LSB_PER_DPS;
+    sz += gzr / GYRO_LSB_PER_DPS;
+    delay(10);
+  }
+  gbx = sx / N; gby = sy / N; gbz = sz / N;
+
+  Serial.print("Gyro bias (deg/s): ");
+  Serial.print(gbx, 2); Serial.print(", ");
+  Serial.print(gby, 2); Serial.print(", ");
+  Serial.println(gbz, 2);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+  Serial.println("\n=== Fall detector + SERVO alarm (UNCONSCIOUS) ===");
+
+  // Servo init
+  alarmServo.setPeriodHertz(50);
+  alarmServo.attach(SERVO_PIN, 500, 2400);
+  motorOff();
+
+  // I2C init
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+
+  uint8_t who = readReg(REG_WHO_AM_I);
+  Serial.print("WHO_AM_I=0x"); Serial.println(who, HEX);
+
+  if (!writeReg(REG_PWR_MGMT_1, 0x00)) {
+    Serial.println("Failed to wake MPU.");
+    while (1) delay(10);
+  }
+  delay(100);
+
+  writeReg(REG_CONFIG, 0x03);
+  writeReg(REG_GYRO_CFG, 0x08);
+  writeReg(REG_ACCEL_CFG, 0x08);
+
+  calibrateGyroBias();
+
+  // init filter near current reading
+  int16_t axr,ayr,azr,gxr,gyr,gzr;
+  readAccelGyroRaw(axr,ayr,azr,gxr,gyr,gzr);
+  float wx = (gxr / GYRO_LSB_PER_DPS) - gbx;
+  float wy = (gyr / GYRO_LSB_PER_DPS) - gby;
+  float wz = (gzr / GYRO_LSB_PER_DPS) - gbz;
+  wMagFilt = norm3(wx,wy,wz);
+
+  Serial.println("State=ARMED");
+}
+
+void loop() {
+  // Read IMU
+  int16_t axr, ayr, azr, gxr, gyr, gzr;
+  readAccelGyroRaw(axr, ayr, azr, gxr, gyr, gzr);
+
+  float ax = axr / ACC_LSB_PER_G;
+  float ay = ayr / ACC_LSB_PER_G;
+  float az = azr / ACC_LSB_PER_G;
+
+  float wx = (gxr / GYRO_LSB_PER_DPS) - gbx;
+  float wy = (gyr / GYRO_LSB_PER_DPS) - gby;
+  float wz = (gzr / GYRO_LSB_PER_DPS) - gbz;
+
+  float aMag = norm3(ax, ay, az);
+  float wMag = norm3(wx, wy, wz);
+
+  wMagFilt = (1.0f - wAlpha) * wMagFilt + wAlpha * wMag;
+
+  unsigned long now = millis();
+
+  // Save previous state for "entered unconscious" edge detection
+  prevState = state;
+
+  // ---------------- State machine ----------------
+  switch (state) {
+    case State::ARMED:
+      if (wMagFilt > ROT_DPS || aMag > IMPACT_G) {
+        state = State::CANDIDATE;
+        tCandidate = now;
+        Serial.println(">>> CANDIDATE (rotation OR impact pre-trigger) <<<");
+      }
+      break;
+
+    case State::CANDIDATE:
+      if (aMag > IMPACT_G) {
+        state = State::IMPACTED;
+        tImpact = now;
+
+        aRef = aMag;
+        wRef = wMagFilt;
+        stableSinceImpact = true;
+
+        Serial.print(">>> IMPACT! aRef=");
+        Serial.print(aRef,2);
+        Serial.print(" wRef=");
+        Serial.print(wRef,2);
+        Serial.println(" <<<");
+      } else if (now - tCandidate > IMPACT_WINDOW_MS) {
+        state = State::ARMED;
+        Serial.println("Candidate expired. Back to ARMED.");
+      }
+      break;
+
+    case State::IMPACTED:
+      if (fabsf(aMag - aRef) > aTol || fabsf(wMagFilt - wRef) > wTol) {
+        stableSinceImpact = false;
+      }
+
+      if (now - tImpact >= UNCONSCIOUS_MS) {
+        if (stableSinceImpact) {
+          state = State::UNCONSCIOUS;
+          Serial.println(">>> UNCONSCIOUS (stable aMag & wMag for 10s after impact) <<<");
+        } else {
+          Serial.println("Movement detected in 10s window (not unconscious). Re-windowing.");
+          tImpact = now;
+          aRef = aMag;
+          wRef = wMagFilt;
+          stableSinceImpact = true;
+        }
+      }
+      break;
+
+    case State::UNCONSCIOUS:
+      // Latched
+      break;
+  }
+
+  // ---------------- Servo control AFTER state update ----------------
+  if (state == State::UNCONSCIOUS) {
+    // If we JUST entered UNCONSCIOUS, kick-start oscillation immediately
+    if (prevState != State::UNCONSCIOUS) {
+      lastServoMoveMs = 0;
+      servoFlip = false;
+      // force an immediate move so you can see/hear it right away
+      alarmServo.write(SERVO_A);
+    }
+    motorOn(now);
+  } else {
+    motorOff();
+  }
+
+  // Debug print
+  if (now - lastPrint > 200) {
+    lastPrint = now;
+    Serial.print("aMag="); Serial.print(aMag, 2);
+    Serial.print(" wMag="); Serial.print(wMagFilt, 2);
+    Serial.print(" state=");
+    Serial.print(state == State::ARMED ? "ARMED" :
+                 state == State::CANDIDATE ? "CANDIDATE" :
+                 state == State::IMPACTED ? "IMPACTED" : "UNCONSCIOUS");
+    Serial.print(" alarmCmd=");
+    Serial.println(state == State::UNCONSCIOUS ? "ON" : "OFF");
+  }
+
+  delay(5);
+}
